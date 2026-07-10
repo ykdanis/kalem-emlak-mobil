@@ -10,12 +10,8 @@ import shutil
 import csv
 import hashlib
 import secrets
-try:
-    import tkinter as tk
-    from tkinter import filedialog
-except ImportError:
-    tk = None
-    filedialog = None
+import tkinter as tk
+from tkinter import filedialog
 import json
 import urllib.parse
 import urllib.request
@@ -110,6 +106,14 @@ def initialize_database():
                 """
                 ALTER TABLE properties
                 ADD COLUMN longitude REAL
+                """
+            )
+
+        if "assigned_employee_id" not in property_columns:
+            connection.execute(
+                """
+                ALTER TABLE properties
+                ADD COLUMN assigned_employee_id INTEGER
                 """
             )
 
@@ -352,20 +356,24 @@ def load_properties():
         rows = connection.execute(
             """
             SELECT
-                id,
-                title,
-                listing_type,
-                property_type,
-                price,
-                square_meter,
-                district,
-                address,
-                status,
-                note,
-                latitude,
-                longitude
+                properties.id,
+                properties.title,
+                properties.listing_type,
+                properties.property_type,
+                properties.price,
+                properties.square_meter,
+                properties.district,
+                properties.address,
+                properties.status,
+                properties.note,
+                properties.latitude,
+                properties.longitude,
+                properties.assigned_employee_id,
+                employee_accounts.full_name AS assigned_employee_name
             FROM properties
-            ORDER BY title COLLATE NOCASE
+            LEFT JOIN employee_accounts
+                ON employee_accounts.id = properties.assigned_employee_id
+            ORDER BY properties.title COLLATE NOCASE
             """
         ).fetchall()
 
@@ -387,9 +395,10 @@ def insert_property(property_data):
                 status,
                 note,
                 latitude,
-                longitude
+                longitude,
+                assigned_employee_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 property_data["title"],
@@ -403,6 +412,7 @@ def insert_property(property_data):
                 property_data["note"],
                 property_data["latitude"],
                 property_data["longitude"],
+                property_data["assigned_employee_id"],
             ),
         )
         connection.commit()
@@ -425,7 +435,8 @@ def update_property(property_id, property_data):
                 status = ?,
                 note = ?,
                 latitude = ?,
-                longitude = ?
+                longitude = ?,
+                assigned_employee_id = ?
             WHERE id = ?
             """,
             (
@@ -440,6 +451,7 @@ def update_property(property_id, property_data):
                 property_data["note"],
                 property_data["latitude"],
                 property_data["longitude"],
+                property_data["assigned_employee_id"],
                 property_id,
             ),
         )
@@ -1337,6 +1349,23 @@ async def build_admin_panel(page: ft.Page):
                             ft.Text(
                                 (
                                     customer.get("interested_employee_name")
+                                    or "İlgilenen personel seçilmedi"
+                                ),
+                                size=13,
+                                expand=True,
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        controls=[
+                            ft.Icon(
+                                ft.Icons.BADGE,
+                                size=18,
+                                color=ft.Colors.BLUE_GREY_700,
+                            ),
+                            ft.Text(
+                                (
+                                    property_item.get("assigned_employee_name")
                                     or "İlgilenen personel seçilmedi"
                                 ),
                                 size=13,
@@ -3429,6 +3458,36 @@ async def build_admin_panel(page: ft.Page):
             on_click=open_map_selector,
         )
 
+        employee_options = [
+            ft.DropdownOption(
+                key="",
+                text="Personel seçilmedi",
+            )
+        ]
+
+        for employee_item in employees:
+            if employee_item["status"] == "Aktif":
+                employee_options.append(
+                    ft.DropdownOption(
+                        key=str(employee_item["id"]),
+                        text=(
+                            f"{employee_item['name']} - "
+                            f"{employee_item['position']}"
+                        ),
+                    )
+                )
+
+        assigned_employee_input = ft.Dropdown(
+            label="İlgilenen Personel",
+            value=(
+                str(property_item["assigned_employee_id"])
+                if property_item
+                and property_item.get("assigned_employee_id") is not None
+                else ""
+            ),
+            options=employee_options,
+        )
+
         status_input = ft.Dropdown(
             label="Durum",
             value=property_item["status"] if property_item else "Aktif",
@@ -3466,6 +3525,20 @@ async def build_admin_panel(page: ft.Page):
             longitude_text = (longitude_input.value or "").strip().replace(",", ".")
             status = status_input.value or "Aktif"
             note = (note_input.value or "").strip()
+
+            assigned_employee_id = None
+
+            if assigned_employee_input.value:
+                try:
+                    assigned_employee_id = int(
+                        assigned_employee_input.value
+                    )
+                except ValueError:
+                    show_message(
+                        "İlgilenen personel seçimi geçersiz.",
+                        ft.Colors.RED_700,
+                    )
+                    return
 
             latitude = None
             longitude = None
@@ -3577,6 +3650,7 @@ async def build_admin_panel(page: ft.Page):
                 "note": note,
                 "latitude": latitude,
                 "longitude": longitude,
+                "assigned_employee_id": assigned_employee_id,
             }
 
             try:
@@ -3627,6 +3701,7 @@ async def build_admin_panel(page: ft.Page):
                         location_status_text,
                         latitude_input,
                         longitude_input,
+                        assigned_employee_input,
                         status_input,
                         note_input,
                     ],
@@ -3923,6 +3998,11 @@ async def build_admin_panel(page: ft.Page):
                 or property_search_query in item["listing_type"].lower()
                 or property_search_query in item["property_type"].lower()
                 or property_search_query in item["status"].lower()
+                or property_search_query
+                in (
+                    item.get("assigned_employee_name")
+                    or ""
+                ).lower()
             ]
 
         search_input = ft.TextField(
@@ -4423,13 +4503,6 @@ async def build_admin_panel(page: ft.Page):
 
         async def choose_document_file(e):
             try:
-                if tk is None or filedialog is None:
-                    show_message(
-                        "Web sürümünde yerel dosya seçimi henüz aktif değil.",
-                        ft.Colors.ORANGE_700,
-                    )
-                    return
-
                 root = tk.Tk()
                 root.withdraw()
                 root.attributes("-topmost", True)
@@ -5021,13 +5094,6 @@ async def build_admin_panel(page: ft.Page):
 
         async def export_report_csv(e):
             try:
-                if tk is None or filedialog is None:
-                    show_message(
-                        "Web sürümünde yerel dosya seçimi henüz aktif değil.",
-                        ft.Colors.ORANGE_700,
-                    )
-                    return
-
                 root = tk.Tk()
                 root.withdraw()
                 root.attributes("-topmost", True)
@@ -5514,13 +5580,6 @@ async def build_admin_panel(page: ft.Page):
 
         async def export_monthly_csv(e):
             try:
-                if tk is None or filedialog is None:
-                    show_message(
-                        "Web sürümünde yerel dosya seçimi henüz aktif değil.",
-                        ft.Colors.ORANGE_700,
-                    )
-                    return
-
                 root = tk.Tk()
                 root.withdraw()
                 root.attributes("-topmost", True)
@@ -6076,13 +6135,6 @@ async def build_admin_panel(page: ft.Page):
 
         async def choose_photo(e):
             try:
-                if tk is None or filedialog is None:
-                    show_message(
-                        "Web sürümünde yerel dosya seçimi henüz aktif değil.",
-                        ft.Colors.ORANGE_700,
-                    )
-                    return
-
                 root = tk.Tk()
                 root.withdraw()
                 root.attributes("-topmost", True)
@@ -6658,13 +6710,6 @@ async def build_admin_panel(page: ft.Page):
 
         async def choose_profile_photo(e):
             try:
-                if tk is None or filedialog is None:
-                    show_message(
-                        "Web sürümünde yerel dosya seçimi henüz aktif değil.",
-                        ft.Colors.ORANGE_700,
-                    )
-                    return
-
                 root = tk.Tk()
                 root.withdraw()
                 root.attributes("-topmost", True)

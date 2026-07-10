@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+kalem_emlak.db
+dokumanlar/
+branda_fotograflari/
+profil_fotograflari/

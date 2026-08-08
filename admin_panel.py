@@ -17,6 +17,13 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from security import (
+    initialize_security_database,
+    log_event,
+    load_audit_logs,
+    load_customer_view_summary,
+    load_customer_view_details,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -64,6 +71,23 @@ def initialize_database():
                 """
                 ALTER TABLE customers
                 ADD COLUMN interested_employee_id INTEGER
+                """
+            )
+
+        if "customer_category" not in customer_columns:
+            connection.execute(
+                """
+                ALTER TABLE customers
+                ADD COLUMN customer_category TEXT NOT NULL DEFAULT 'Yeni'
+                """
+            )
+
+            # Eski "Potansiyel" durumundaki müşterileri yeni nitelik sistemine taşı.
+            connection.execute(
+                """
+                UPDATE customers
+                SET customer_category = 'Potansiyelli'
+                WHERE status = 'Potansiyel'
                 """
             )
 
@@ -125,7 +149,7 @@ def initialize_database():
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 email TEXT NOT NULL DEFAULT '',
                 phone TEXT NOT NULL DEFAULT '',
-                position TEXT NOT NULL DEFAULT 'Emlak Danışmanı',
+                position TEXT NOT NULL DEFAULT 'Kiralık Danışmanı',
                 password_hash TEXT NOT NULL,
                 password_salt TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 1,
@@ -145,7 +169,7 @@ def initialize_database():
             connection.execute(
                 """
                 ALTER TABLE employee_accounts
-                ADD COLUMN position TEXT NOT NULL DEFAULT 'Emlak Danışmanı'
+                ADD COLUMN position TEXT NOT NULL DEFAULT 'Kiralık Danışmanı'
                 """
             )
 
@@ -192,6 +216,23 @@ def initialize_database():
                 VALUES ('remove_demo_data_v1')
                 """
             )
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS appointments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                customer TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                date TEXT NOT NULL,
+                time TEXT NOT NULL,
+                property_name TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'Bekliyor',
+                assigned_employee_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
 
         connection.execute(
             """
@@ -246,6 +287,7 @@ def load_customers():
                 customers.status,
                 customers.note,
                 customers.favorite,
+                customers.customer_category,
                 customers.interested_employee_id,
                 employee_accounts.full_name AS interested_employee_name
             FROM customers
@@ -271,9 +313,10 @@ def insert_customer(customer_data):
                 district,
                 status,
                 note,
-                interested_employee_id
+                interested_employee_id,
+                customer_category
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 customer_data["name"],
@@ -285,6 +328,7 @@ def insert_customer(customer_data):
                 customer_data["status"],
                 customer_data["note"],
                 customer_data["interested_employee_id"],
+                customer_data["customer_category"],
             ),
         )
         connection.commit()
@@ -305,7 +349,8 @@ def update_customer(customer_id, customer_data):
                 district = ?,
                 status = ?,
                 note = ?,
-                interested_employee_id = ?
+                interested_employee_id = ?,
+                customer_category = ?
             WHERE id = ?
             """,
             (
@@ -318,6 +363,7 @@ def update_customer(customer_id, customer_data):
                 customer_data["status"],
                 customer_data["note"],
                 customer_data["interested_employee_id"],
+                customer_data["customer_category"],
                 customer_id,
             ),
         )
@@ -859,10 +905,78 @@ def delete_employee_account(employee_id):
         connection.commit()
 
 
+
+def load_appointments():
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            """
+            SELECT a.id, a.customer, a.phone, a.date, a.time,
+                   a.property_name AS property, a.note, a.status,
+                   a.assigned_employee_id,
+                   e.full_name AS assigned_employee_name
+            FROM appointments a
+            LEFT JOIN employee_accounts e ON e.id = a.assigned_employee_id
+            ORDER BY a.id DESC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def insert_appointment_db(data):
+    with sqlite3.connect(DB_PATH) as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO appointments(
+                customer, phone, date, time, property_name,
+                note, status, assigned_employee_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data["customer"], data["phone"], data["date"], data["time"],
+                data["property"], data["note"], data["status"],
+                data["assigned_employee_id"],
+            ),
+        )
+        connection.commit()
+        return cursor.lastrowid
+
+
+def update_appointment_db(appointment_id, data):
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute(
+            """
+            UPDATE appointments
+            SET customer=?, phone=?, date=?, time=?, property_name=?,
+                note=?, status=?, assigned_employee_id=?
+            WHERE id=?
+            """,
+            (
+                data["customer"], data["phone"], data["date"], data["time"],
+                data["property"], data["note"], data["status"],
+                data["assigned_employee_id"], appointment_id,
+            ),
+        )
+        connection.commit()
+
+
+def delete_appointment_db(appointment_id):
+    with sqlite3.connect(DB_PATH) as connection:
+        connection.execute("DELETE FROM appointments WHERE id=?", (appointment_id,))
+        connection.commit()
+
+
 async def build_admin_panel(page: ft.Page):
+    initialize_security_database()
     page.title = "Kalem Emlak - Yönetici Paneli"
     page.bgcolor = ft.Colors.GREY_100
     page.padding = 0
+
+    user_data = page.data if isinstance(page.data, dict) else {}
+    current_user_id = user_data.get("user_id")
+    current_user_name = user_data.get("user_name", "Yönetici")
+    current_user_role = user_data.get("user_role", "admin")
 
     # --------------------------------------------------
     # GEÇİCİ RANDEVU VERİLERİ
@@ -870,9 +984,7 @@ async def build_admin_panel(page: ft.Page):
     # Sonraki aşamada SQLite kullanacağız.
     # --------------------------------------------------
 
-    appointments = []
-
-    next_appointment_id = 1
+    appointments = load_appointments()
 
     # --------------------------------------------------
     # KALICI ÇALIŞAN VERİLERİ - SQLite
@@ -886,6 +998,7 @@ async def build_admin_panel(page: ft.Page):
     employees = load_employee_accounts()
     customers = load_customers()
     customer_search_query = ""
+    customer_category_filter = "Tümü"
 
     properties = load_properties()
     property_search_query = ""
@@ -988,6 +1101,28 @@ async def build_admin_panel(page: ft.Page):
             max_lines=4,
         )
 
+        appointment_employee_options = [
+            ft.DropdownOption(key="", text="Personel seçilmedi")
+        ]
+        for employee_item in employees:
+            if employee_item["status"] == "Aktif":
+                appointment_employee_options.append(
+                    ft.DropdownOption(
+                        key=str(employee_item["id"]),
+                        text=f"{employee_item['name']} - {employee_item['position']}",
+                    )
+                )
+
+        assigned_employee_input = ft.Dropdown(
+            label="Atanan Personel",
+            value=(
+                str(appointment.get("assigned_employee_id"))
+                if appointment and appointment.get("assigned_employee_id")
+                else ""
+            ),
+            options=appointment_employee_options,
+        )
+
         status_input = ft.Dropdown(
             label="Randevu Durumu",
             value=appointment["status"] if appointment else "Bekliyor",
@@ -1012,7 +1147,6 @@ async def build_admin_panel(page: ft.Page):
         )
 
         async def save_appointment(e):
-            nonlocal next_appointment_id
 
             customer = (customer_input.value or "").strip()
             phone = (phone_input.value or "").strip()
@@ -1021,6 +1155,11 @@ async def build_admin_panel(page: ft.Page):
             property_name = (property_input.value or "").strip()
             note = (note_input.value or "").strip()
             status = status_input.value or "Bekliyor"
+            assigned_employee_id = (
+                int(assigned_employee_input.value)
+                if assigned_employee_input.value
+                else None
+            )
 
             if not customer:
                 show_message(
@@ -1076,33 +1215,26 @@ async def build_admin_panel(page: ft.Page):
                 )
                 return
 
+            appointment_data = {
+                "customer": customer,
+                "phone": phone,
+                "date": appointment_date,
+                "time": appointment_time,
+                "property": property_name,
+                "note": note,
+                "status": status,
+                "assigned_employee_id": assigned_employee_id,
+            }
+
             if appointment:
-                appointment["customer"] = customer
-                appointment["phone"] = phone
-                appointment["date"] = appointment_date
-                appointment["time"] = appointment_time
-                appointment["property"] = property_name
-                appointment["note"] = note
-                appointment["status"] = status
-
+                update_appointment_db(appointment["id"], appointment_data)
                 success_message = "Randevu güncellendi."
-
             else:
-                appointments.append(
-                    {
-                        "id": next_appointment_id,
-                        "customer": customer,
-                        "phone": phone,
-                        "date": appointment_date,
-                        "time": appointment_time,
-                        "property": property_name,
-                        "note": note,
-                        "status": status,
-                    }
-                )
-
-                next_appointment_id += 1
+                insert_appointment_db(appointment_data)
                 success_message = "Yeni randevu eklendi."
+
+            appointments.clear()
+            appointments.extend(load_appointments())
 
             page.pop_dialog()
             refresh_appointments_page()
@@ -1134,6 +1266,7 @@ async def build_admin_panel(page: ft.Page):
                             ],
                         ),
                         property_input,
+                        assigned_employee_input,
                         note_input,
                         status_input,
                     ],
@@ -1178,7 +1311,9 @@ async def build_admin_panel(page: ft.Page):
 
     def confirm_delete_appointment(appointment):
         async def delete_appointment(e):
-            appointments.remove(appointment)
+            delete_appointment_db(appointment["id"])
+            appointments.clear()
+            appointments.extend(load_appointments())
 
             page.pop_dialog()
             refresh_appointments_page()
@@ -1713,20 +1848,27 @@ async def build_admin_panel(page: ft.Page):
 
         position_input = ft.Dropdown(
             label="Görev",
-            value=employee["position"] if employee else "Emlak Danışmanı",
+            value=employee["position"] if employee else "Kiralık Danışmanı",
             options=[
-                ft.DropdownOption(key="Yönetici", text="Yönetici"),
                 ft.DropdownOption(
-                    key="Emlak Danışmanı",
-                    text="Emlak Danışmanı",
+                    key="Kiralık Danışmanı",
+                    text="Kiralık Danışmanı",
                 ),
                 ft.DropdownOption(
-                    key="Ofis Personeli",
-                    text="Ofis Personeli",
+                    key="Satılık Danışmanı",
+                    text="Satılık Danışmanı",
                 ),
                 ft.DropdownOption(
-                    key="Saha Personeli",
-                    text="Saha Personeli",
+                    key="Müdür",
+                    text="Müdür",
+                ),
+                ft.DropdownOption(
+                    key="Sekreter",
+                    text="Sekreter",
+                ),
+                ft.DropdownOption(
+                    key="Brandacı",
+                    text="Brandacı",
                 ),
             ],
         )
@@ -1767,7 +1909,7 @@ async def build_admin_panel(page: ft.Page):
             name = (name_input.value or "").strip()
             phone = (phone_input.value or "").strip()
             email = (email_input.value or "").strip()
-            position = position_input.value or "Emlak Danışmanı"
+            position = position_input.value or "Kiralık Danışmanı"
             username = (username_input.value or "").strip()
             password = (password_input.value or "").strip()
             status = status_input.value or "Aktif"
@@ -2094,7 +2236,7 @@ async def build_admin_panel(page: ft.Page):
                 content=ft.Row(
                     controls=[
                         ft.Image(
-                            src="logo.png",
+                            src="kalem_logo_v2.png",
                             width=105,
                             height=65,
                             fit="contain",
@@ -2235,6 +2377,14 @@ async def build_admin_panel(page: ft.Page):
         }
         return colors.get(status, ft.Colors.BLUE_GREY_600)
 
+    def customer_category_color(category: str):
+        colors = {
+            "VIP": ft.Colors.PURPLE_700,
+            "Potansiyelli": ft.Colors.ORANGE_700,
+            "Yeni": ft.Colors.BLUE_700,
+        }
+        return colors.get(category, ft.Colors.BLUE_GREY_600)
+
     def refresh_customers_page():
         if selected_page != "Müşteriler":
             return
@@ -2346,6 +2496,23 @@ async def build_admin_panel(page: ft.Page):
             options=employee_options,
         )
 
+        customer_category_input = ft.Dropdown(
+            label="Müşteri Niteliği",
+            value=(
+                customer.get("customer_category", "Yeni")
+                if customer
+                else "Yeni"
+            ),
+            options=[
+                ft.DropdownOption(key="VIP", text="VIP"),
+                ft.DropdownOption(
+                    key="Potansiyelli",
+                    text="Potansiyelli",
+                ),
+                ft.DropdownOption(key="Yeni", text="Yeni"),
+            ],
+        )
+
         status_input = ft.Dropdown(
             label="Müşteri Durumu",
             value=customer["status"] if customer else "Aktif",
@@ -2380,6 +2547,9 @@ async def build_admin_panel(page: ft.Page):
             budget = (budget_input.value or "").strip()
             district = (district_input.value or "").strip()
             status = status_input.value or "Aktif"
+            customer_category = (
+                customer_category_input.value or "Yeni"
+            )
             note = (note_input.value or "").strip()
 
             interested_employee_id = None
@@ -2433,6 +2603,7 @@ async def build_admin_panel(page: ft.Page):
                 "status": status,
                 "note": note,
                 "interested_employee_id": interested_employee_id,
+                "customer_category": customer_category,
             }
 
             try:
@@ -2441,9 +2612,27 @@ async def build_admin_panel(page: ft.Page):
                         customer["id"],
                         customer_data,
                     )
+                    log_event(
+                        current_user_id,
+                        current_user_name,
+                        current_user_role,
+                        "Müşteri güncellendi",
+                        "Müşteri",
+                        customer["id"],
+                        customer_data["name"],
+                    )
                     message = "Müşteri bilgileri güncellendi."
                 else:
-                    insert_customer(customer_data)
+                    new_customer_id = insert_customer(customer_data)
+                    log_event(
+                        current_user_id,
+                        current_user_name,
+                        current_user_role,
+                        "Müşteri oluşturuldu",
+                        "Müşteri",
+                        new_customer_id,
+                        customer_data["name"],
+                    )
                     message = "Yeni müşteri eklendi."
             except sqlite3.IntegrityError:
                 show_message(
@@ -2479,6 +2668,7 @@ async def build_admin_panel(page: ft.Page):
                         budget_input,
                         district_input,
                         interested_employee_input,
+                        customer_category_input,
                         status_input,
                         note_input,
                     ],
@@ -2526,6 +2716,15 @@ async def build_admin_panel(page: ft.Page):
 
             try:
                 delete_customer_from_database(customer["id"])
+                log_event(
+                    current_user_id,
+                    current_user_name,
+                    current_user_role,
+                    "Müşteri silindi",
+                    "Müşteri",
+                    customer["id"],
+                    customer.get("name", ""),
+                )
                 customers = load_customers()
             except sqlite3.Error as error:
                 page.pop_dialog()
@@ -2640,21 +2839,49 @@ async def build_admin_panel(page: ft.Page):
                                 expand=True,
                                 spacing=2,
                             ),
-                            ft.Container(
-                                content=ft.Text(
-                                    customer["status"],
-                                    size=11,
-                                    color=ft.Colors.WHITE,
-                                    weight=ft.FontWeight.BOLD,
-                                ),
-                                bgcolor=customer_status_color(
-                                    customer["status"]
-                                ),
-                                border_radius=20,
-                                padding=ft.Padding.symmetric(
-                                    horizontal=10,
-                                    vertical=5,
-                                ),
+                            ft.Column(
+                                controls=[
+                                    ft.Container(
+                                        content=ft.Text(
+                                            customer.get(
+                                                "customer_category",
+                                                "Yeni",
+                                            ),
+                                            size=11,
+                                            color=ft.Colors.WHITE,
+                                            weight=ft.FontWeight.BOLD,
+                                        ),
+                                        bgcolor=customer_category_color(
+                                            customer.get(
+                                                "customer_category",
+                                                "Yeni",
+                                            )
+                                        ),
+                                        border_radius=20,
+                                        padding=ft.Padding.symmetric(
+                                            horizontal=10,
+                                            vertical=5,
+                                        ),
+                                    ),
+                                    ft.Container(
+                                        content=ft.Text(
+                                            customer["status"],
+                                            size=10,
+                                            color=ft.Colors.WHITE,
+                                            weight=ft.FontWeight.BOLD,
+                                        ),
+                                        bgcolor=customer_status_color(
+                                            customer["status"]
+                                        ),
+                                        border_radius=20,
+                                        padding=ft.Padding.symmetric(
+                                            horizontal=8,
+                                            vertical=4,
+                                        ),
+                                    ),
+                                ],
+                                spacing=5,
+                                horizontal_alignment=ft.CrossAxisAlignment.END,
                             ),
                         ],
                     ),
@@ -2821,21 +3048,38 @@ async def build_admin_panel(page: ft.Page):
             ).strip().lower()
             refresh_customers_page()
 
-        active_count = sum(
+        async def category_changed(e):
+            nonlocal customer_category_filter
+            customer_category_filter = e.control.data
+            refresh_customers_page()
+
+        vip_count = sum(
             1 for customer in customers
-            if customer["status"] == "Aktif"
+            if customer.get("customer_category", "Yeni") == "VIP"
         )
         potential_count = sum(
             1 for customer in customers
-            if customer["status"] == "Potansiyel"
+            if customer.get("customer_category", "Yeni") == "Potansiyelli"
+        )
+        new_count = sum(
+            1 for customer in customers
+            if customer.get("customer_category", "Yeni") == "Yeni"
         )
 
         filtered_customers = customers
 
+        if customer_category_filter != "Tümü":
+            filtered_customers = [
+                customer
+                for customer in filtered_customers
+                if customer.get("customer_category", "Yeni")
+                == customer_category_filter
+            ]
+
         if customer_search_query:
             filtered_customers = [
                 customer
-                for customer in customers
+                for customer in filtered_customers
                 if customer_search_query in customer["name"].lower()
                 or customer_search_query in customer["phone"].lower()
                 or customer_search_query in customer["district"].lower()
@@ -2846,6 +3090,8 @@ async def build_admin_panel(page: ft.Page):
                     customer.get("interested_employee_name")
                     or ""
                 ).lower()
+                or customer_search_query
+                in customer.get("customer_category", "Yeni").lower()
             ]
 
         search_input = ft.TextField(
@@ -2901,23 +3147,95 @@ async def build_admin_panel(page: ft.Page):
                         "Toplam",
                         str(len(customers)),
                         ft.Icons.GROUP,
-                        ft.Colors.BLUE_700,
+                        ft.Colors.BLUE_GREY_700,
                     ),
                     create_stat_card(
-                        "Aktif",
-                        str(active_count),
-                        ft.Icons.CHECK_CIRCLE,
-                        ft.Colors.GREEN_700,
-                    ),
-                    create_stat_card(
-                        "Potansiyel",
-                        str(potential_count),
+                        "VIP",
+                        str(vip_count),
                         ft.Icons.STAR,
+                        ft.Colors.PURPLE_700,
+                    ),
+                    create_stat_card(
+                        "Potansiyelli",
+                        str(potential_count),
+                        ft.Icons.LOCAL_FIRE_DEPARTMENT,
                         ft.Colors.ORANGE_700,
+                    ),
+                    create_stat_card(
+                        "Yeni",
+                        str(new_count),
+                        ft.Icons.PERSON_ADD,
+                        ft.Colors.BLUE_700,
                     ),
                 ],
                 spacing=10,
                 run_spacing=10,
+            ),
+            ft.Row(
+                controls=[
+                    ft.Button(
+                        content=ft.Text("Tüm Müşteriler"),
+                        data="Tümü",
+                        bgcolor=(
+                            ft.Colors.BLUE_GREY_700
+                            if customer_category_filter == "Tümü"
+                            else ft.Colors.WHITE
+                        ),
+                        color=(
+                            ft.Colors.WHITE
+                            if customer_category_filter == "Tümü"
+                            else ft.Colors.BLUE_GREY_800
+                        ),
+                        on_click=category_changed,
+                    ),
+                    ft.Button(
+                        content=ft.Text("⭐ VIP"),
+                        data="VIP",
+                        bgcolor=(
+                            ft.Colors.PURPLE_700
+                            if customer_category_filter == "VIP"
+                            else ft.Colors.WHITE
+                        ),
+                        color=(
+                            ft.Colors.WHITE
+                            if customer_category_filter == "VIP"
+                            else ft.Colors.PURPLE_700
+                        ),
+                        on_click=category_changed,
+                    ),
+                    ft.Button(
+                        content=ft.Text("🔥 Potansiyelli"),
+                        data="Potansiyelli",
+                        bgcolor=(
+                            ft.Colors.ORANGE_700
+                            if customer_category_filter == "Potansiyelli"
+                            else ft.Colors.WHITE
+                        ),
+                        color=(
+                            ft.Colors.WHITE
+                            if customer_category_filter == "Potansiyelli"
+                            else ft.Colors.ORANGE_700
+                        ),
+                        on_click=category_changed,
+                    ),
+                    ft.Button(
+                        content=ft.Text("🆕 Yeni"),
+                        data="Yeni",
+                        bgcolor=(
+                            ft.Colors.BLUE_700
+                            if customer_category_filter == "Yeni"
+                            else ft.Colors.WHITE
+                        ),
+                        color=(
+                            ft.Colors.WHITE
+                            if customer_category_filter == "Yeni"
+                            else ft.Colors.BLUE_700
+                        ),
+                        on_click=category_changed,
+                    ),
+                ],
+                wrap=True,
+                spacing=8,
             ),
             search_input,
         ]
@@ -3659,9 +3977,27 @@ async def build_admin_panel(page: ft.Page):
                         property_item["id"],
                         property_data,
                     )
+                    log_event(
+                        current_user_id,
+                        current_user_name,
+                        current_user_role,
+                        "Dükkan güncellendi",
+                        "Dükkan",
+                        property_item["id"],
+                        property_data["title"],
+                    )
                     message = "Dükkan bilgileri güncellendi."
                 else:
-                    insert_property(property_data)
+                    new_property_id = insert_property(property_data)
+                    log_event(
+                        current_user_id,
+                        current_user_name,
+                        current_user_role,
+                        "Dükkan oluşturuldu",
+                        "Dükkan",
+                        new_property_id,
+                        property_data["title"],
+                    )
                     message = "Yeni dükkan eklendi."
 
                 properties = load_properties()
@@ -3749,6 +4085,15 @@ async def build_admin_panel(page: ft.Page):
 
             try:
                 delete_property_from_database(property_item["id"])
+                log_event(
+                    current_user_id,
+                    current_user_name,
+                    current_user_role,
+                    "Dükkan silindi",
+                    "Dükkan",
+                    property_item["id"],
+                    property_item.get("title", ""),
+                )
                 properties = load_properties()
             except sqlite3.Error as error:
                 page.pop_dialog()
@@ -5265,7 +5610,7 @@ async def build_admin_panel(page: ft.Page):
                 content=ft.Row(
                     controls=[
                         ft.Image(
-                            src="logo.png",
+                            src="kalem_logo_v2.png",
                             width=105,
                             height=65,
                             fit="contain",
@@ -6874,7 +7219,7 @@ async def build_admin_panel(page: ft.Page):
                 content=ft.Row(
                     controls=[
                         ft.Image(
-                            src="logo.png",
+                            src="kalem_logo_v2.png",
                             width=105,
                             height=68,
                             fit="contain",
@@ -6990,6 +7335,341 @@ async def build_admin_panel(page: ft.Page):
             ),
         ]
 
+
+    def build_security_center_page():
+        logs = load_audit_logs(300)
+        customer_views = load_customer_view_summary(30)
+
+        failed_logins = sum(
+            1
+            for item in logs
+            if item.get("action") == "Başarısız giriş denemesi"
+        )
+
+        total_customer_views = sum(
+            int(item.get("view_count") or 0)
+            for item in customer_views
+        )
+
+        async def show_view_details(summary_item):
+            details = load_customer_view_details(
+                int(summary_item["user_id"]),
+                int(summary_item["customer_id"]),
+                summary_item["view_date"],
+            )
+
+            detail_controls = [
+                ft.Text(
+                    (
+                        f"{summary_item['user_name']} • "
+                        f"{summary_item['customer_name']} • "
+                        f"{summary_item['view_date']}"
+                    ),
+                    weight=ft.FontWeight.BOLD,
+                ),
+                ft.Divider(),
+            ]
+
+            for detail in details:
+                detail_controls.append(
+                    ft.Row(
+                        controls=[
+                            ft.Icon(
+                                ft.Icons.ACCESS_TIME,
+                                size=18,
+                                color=ft.Colors.BLUE_700,
+                            ),
+                            ft.Text(
+                                detail["viewed_at"],
+                                expand=True,
+                            ),
+                        ],
+                    )
+                )
+
+            page.show_dialog(
+                ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Müşteri Görüntüleme Saatleri"),
+                    content=ft.Container(
+                        content=ft.Column(
+                            controls=detail_controls,
+                            tight=True,
+                            spacing=8,
+                            scroll=ft.ScrollMode.AUTO,
+                        ),
+                        width=500,
+                        height=400,
+                    ),
+                    actions=[
+                        ft.Button(
+                            content=ft.Text("Kapat"),
+                            on_click=lambda e: page.pop_dialog(),
+                        ),
+                    ],
+                )
+            )
+
+        view_controls = []
+
+        for summary_item in customer_views:
+            async def details_click(
+                e,
+                selected_item=summary_item,
+            ):
+                await show_view_details(selected_item)
+
+            view_controls.append(
+                ft.Container(
+                    content=ft.Column(
+                        controls=[
+                            ft.Row(
+                                controls=[
+                                    ft.Icon(
+                                        ft.Icons.PERSON_SEARCH,
+                                        color=ft.Colors.PURPLE_700,
+                                    ),
+                                    ft.Column(
+                                        controls=[
+                                            ft.Text(
+                                                summary_item["user_name"],
+                                                weight=ft.FontWeight.BOLD,
+                                            ),
+                                            ft.Text(
+                                                summary_item["customer_name"],
+                                                size=12,
+                                                color=ft.Colors.GREY_600,
+                                            ),
+                                        ],
+                                        expand=True,
+                                        spacing=2,
+                                    ),
+                                    ft.Container(
+                                        content=ft.Text(
+                                            (
+                                                f"{summary_item['view_count']} "
+                                                "kez"
+                                            ),
+                                            color=ft.Colors.WHITE,
+                                            weight=ft.FontWeight.BOLD,
+                                        ),
+                                        bgcolor=ft.Colors.PURPLE_700,
+                                        border_radius=14,
+                                        padding=ft.Padding.symmetric(
+                                            horizontal=10,
+                                            vertical=5,
+                                        ),
+                                    ),
+                                ],
+                            ),
+                            ft.Text(
+                                f"Tarih: {summary_item['view_date']}",
+                                size=12,
+                            ),
+                            ft.Text(
+                                (
+                                    "Saatler: "
+                                    f"{summary_item.get('view_times') or '-'}"
+                                ),
+                                size=12,
+                                color=ft.Colors.BLUE_GREY_700,
+                            ),
+                            ft.TextButton(
+                                content=ft.Row(
+                                    controls=[
+                                        ft.Icon(
+                                            ft.Icons.HISTORY,
+                                            size=17,
+                                        ),
+                                        ft.Text("Ayrıntılı Saatleri Aç"),
+                                    ],
+                                    tight=True,
+                                ),
+                                on_click=details_click,
+                            ),
+                        ],
+                        spacing=7,
+                    ),
+                    bgcolor=ft.Colors.WHITE,
+                    border=ft.Border.all(
+                        1,
+                        ft.Colors.PURPLE_100,
+                    ),
+                    border_radius=10,
+                    padding=12,
+                )
+            )
+
+        if not view_controls:
+            view_controls.append(
+                ft.Container(
+                    content=ft.Text(
+                        (
+                            "Son 30 günde çalışanlar tarafından "
+                            "görüntülenen müşteri bulunmuyor."
+                        ),
+                        color=ft.Colors.GREY_600,
+                    ),
+                    bgcolor=ft.Colors.WHITE,
+                    padding=20,
+                    border_radius=10,
+                )
+            )
+
+        log_controls = []
+
+        for item in logs:
+            entity_text = item.get("entity_type") or "Sistem"
+            if item.get("entity_id") is not None:
+                entity_text += f" #{item['entity_id']}"
+
+            log_controls.append(
+                ft.Container(
+                    content=ft.Column(
+                        controls=[
+                            ft.Row(
+                                controls=[
+                                    ft.Icon(
+                                        ft.Icons.SECURITY,
+                                        size=19,
+                                        color=ft.Colors.BLUE_GREY_700,
+                                    ),
+                                    ft.Text(
+                                        item.get("action", ""),
+                                        weight=ft.FontWeight.BOLD,
+                                        expand=True,
+                                    ),
+                                    ft.Text(
+                                        item.get("created_at", ""),
+                                        size=11,
+                                        color=ft.Colors.GREY_600,
+                                    ),
+                                ],
+                            ),
+                            ft.Text(
+                                f"{item.get('user_name') or 'Bilinmeyen'} "
+                                f"({item.get('user_role') or '-'}) • {entity_text}",
+                                size=12,
+                                color=ft.Colors.BLUE_GREY_700,
+                            ),
+                            ft.Text(
+                                item.get("details") or "Detay bulunmuyor.",
+                                size=12,
+                                color=ft.Colors.GREY_600,
+                            ),
+                        ],
+                        spacing=5,
+                    ),
+                    bgcolor=ft.Colors.WHITE,
+                    border=ft.Border.all(
+                        1,
+                        ft.Colors.GREY_300,
+                    ),
+                    border_radius=10,
+                    padding=12,
+                )
+            )
+
+        if not log_controls:
+            log_controls.append(
+                ft.Container(
+                    content=ft.Text(
+                        "Henüz güvenlik kaydı bulunmuyor.",
+                        color=ft.Colors.GREY_600,
+                    ),
+                    bgcolor=ft.Colors.WHITE,
+                    border_radius=10,
+                    padding=20,
+                )
+            )
+
+        return [
+            ft.ResponsiveRow(
+                controls=[
+                    create_stat_card(
+                        "Son 300 işlem",
+                        str(len(logs)),
+                        ft.Icons.HISTORY,
+                        ft.Colors.BLUE_700,
+                    ),
+                    create_stat_card(
+                        "Müşteri görüntüleme",
+                        str(total_customer_views),
+                        ft.Icons.VISIBILITY,
+                        ft.Colors.PURPLE_700,
+                    ),
+                    create_stat_card(
+                        "Başarısız giriş",
+                        str(failed_logins),
+                        ft.Icons.WARNING_AMBER,
+                        ft.Colors.RED_700,
+                    ),
+                    create_stat_card(
+                        "Hesap kilidi",
+                        "5 / 30 dk",
+                        ft.Icons.LOCK,
+                        ft.Colors.ORANGE_700,
+                    ),
+                ],
+                spacing=12,
+                run_spacing=12,
+            ),
+            ft.Container(
+                content=ft.Column(
+                    controls=[
+                        ft.Text(
+                            "Müşteri Görüntüleme Takibi",
+                            size=20,
+                            weight=ft.FontWeight.BOLD,
+                        ),
+                        ft.Text(
+                            (
+                                "Son 30 günde hangi çalışanın hangi müşteriyi "
+                                "kaç kez ve hangi saatlerde açtığını gösterir."
+                            ),
+                            color=ft.Colors.GREY_600,
+                        ),
+                    ],
+                    spacing=3,
+                ),
+                bgcolor=ft.Colors.WHITE,
+                border_radius=12,
+                padding=16,
+            ),
+            ft.Column(
+                controls=view_controls,
+                spacing=8,
+            ),
+            ft.Divider(height=25),
+            ft.Container(
+                content=ft.Column(
+                    controls=[
+                        ft.Text(
+                            "Tüm Güvenlik İşlemleri",
+                            size=20,
+                            weight=ft.FontWeight.BOLD,
+                        ),
+                        ft.Text(
+                            (
+                                "Girişler ile müşteri ve dükkan işlemleri "
+                                "tarih sırasına göre listelenir."
+                            ),
+                            color=ft.Colors.GREY_600,
+                        ),
+                    ],
+                    spacing=3,
+                ),
+                bgcolor=ft.Colors.WHITE,
+                border_radius=12,
+                padding=16,
+            ),
+            ft.Column(
+                controls=log_controls,
+                spacing=8,
+            ),
+        ]
+
+
     # --------------------------------------------------
     # SAYFA DEĞİŞTİRME
     # --------------------------------------------------
@@ -7049,6 +7729,10 @@ async def build_admin_panel(page: ft.Page):
             content_area.controls.extend(
                 build_profile_page()
             )
+        elif page_name == "Güvenlik Merkezi":
+            content_area.controls.extend(
+                build_security_center_page()
+            )
         else:
             title, description, icon = page_information[page_name]
 
@@ -7107,7 +7791,7 @@ async def build_admin_panel(page: ft.Page):
                 controls=[
                     ft.Container(
                         content=ft.Image(
-                            src="logo.png",
+                            src="kalem_logo_v2.png",
                             width=95,
                             height=62,
                             fit="contain",
@@ -7153,6 +7837,7 @@ async def build_admin_panel(page: ft.Page):
         create_menu_item("Raporlar", ft.Icons.BAR_CHART),
         create_menu_item("Aylık Faaliyet Raporu", ft.Icons.ASSESSMENT),
         create_menu_item("Brandalar", ft.Icons.FLAG),
+        create_menu_item("Güvenlik Merkezi", ft.Icons.SECURITY),
         ft.Divider(height=1),
         create_menu_item("Profil", ft.Icons.ACCOUNT_CIRCLE),
     ]
@@ -7223,7 +7908,7 @@ async def build_admin_panel(page: ft.Page):
                     on_click=open_drawer,
                 ),
                 ft.Image(
-                    src="logo.png",
+                    src="kalem_logo_v2.png",
                     width=58,
                     height=38,
                     fit="contain",

@@ -7,6 +7,14 @@ from pathlib import Path
 
 from admin_panel import build_admin_panel
 from employee_panel import build_employee_panel
+from sekreter_panel import build_sekreter_panel
+from brandaci_panel import build_brandaci_panel
+from security import (
+    initialize_security_database,
+    get_lock_remaining_seconds,
+    record_login_attempt,
+    log_event,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -45,6 +53,20 @@ def initialize_auth_database() -> None:
             )
             """
         )
+
+        employee_columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(employee_accounts)"
+            ).fetchall()
+        }
+        if "position" not in employee_columns:
+            connection.execute(
+                """
+                ALTER TABLE employee_accounts
+                ADD COLUMN position TEXT NOT NULL DEFAULT 'Kiralık Danışmanı'
+                """
+            )
 
         connection.commit()
 
@@ -176,6 +198,7 @@ def authenticate_employee(
                 username,
                 email,
                 phone,
+                position,
                 password_hash,
                 password_salt,
                 is_active
@@ -208,6 +231,7 @@ def authenticate_employee(
 
 async def main(page: ft.Page):
     initialize_auth_database()
+    initialize_security_database()
 
     page.title = "Kalem Emlak - Giriş"
     page.theme_mode = ft.ThemeMode.LIGHT
@@ -446,6 +470,20 @@ async def main(page: ft.Page):
             )
             return
 
+        remaining_seconds = get_lock_remaining_seconds(
+            username,
+            current_role["value"],
+        )
+
+        if remaining_seconds > 0:
+            remaining_minutes = max(1, (remaining_seconds + 59) // 60)
+            show_message(
+                f"Bu hesap geçici olarak kilitli. "
+                f"Yaklaşık {remaining_minutes} dakika sonra tekrar deneyin.",
+                ft.Colors.RED_700,
+            )
+            return
+
         try:
             account = (
                 authenticate_admin(username, password)
@@ -460,8 +498,22 @@ async def main(page: ft.Page):
             return
 
         if account is None:
+            record_login_attempt(
+                username,
+                current_role["value"],
+                False,
+            )
+            log_event(
+                None,
+                username,
+                current_role["value"],
+                "Başarısız giriş denemesi",
+                "Oturum",
+                details="Kullanıcı adı veya şifre hatalı.",
+            )
             show_message(
-                "Kullanıcı adı veya şifre hatalı.",
+                "Kullanıcı adı veya şifre hatalı. "
+                "5 başarısız denemede hesap 30 dakika kilitlenir.",
                 ft.Colors.RED_700,
             )
             return
@@ -472,12 +524,26 @@ async def main(page: ft.Page):
             else "Çalışan"
         )
 
+        record_login_attempt(
+            username,
+            current_role["value"],
+            True,
+        )
+        log_event(
+            account["id"],
+            account["full_name"],
+            current_role["value"],
+            "Başarılı giriş",
+            "Oturum",
+        )
+
         page.data = {
             "user_id": account["id"],
             "user_name": account["full_name"],
             "user_username": account["username"],
             "user_email": account["email"],
             "user_phone": account["phone"],
+            "user_position": account.get("position", ""),
             "user_role": current_role["value"],
             "user_role_name": role_name,
         }
@@ -485,7 +551,13 @@ async def main(page: ft.Page):
         page.clean()
 
         if current_role["value"] == "employee":
-            await build_employee_panel(page)
+            position = account.get("position", "")
+            if position == "Brandacı":
+                await build_brandaci_panel(page)
+            elif position == "Sekreter":
+                await build_sekreter_panel(page)
+            else:
+                await build_employee_panel(page)
         else:
             await build_admin_panel(page)
 
@@ -552,7 +624,7 @@ async def main(page: ft.Page):
                 controls=[
                     ft.Container(
                         content=ft.Image(
-                            src="logo.png",
+                            src="kalem_logo_v2.png",
                             width=190,
                             height=105,
                             fit="contain",
@@ -621,7 +693,8 @@ async def main(page: ft.Page):
 if __name__ == "__main__":
     ft.run(
         main,
+        view=ft.AppView.WEB_BROWSER,
         host="0.0.0.0",
-        port=int(os.getenv("PORT", "8000")),
+        port=int(os.environ.get("PORT", "10000")),
         assets_dir="assets",
     )

@@ -2,6 +2,7 @@ import flet as ft
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from security import initialize_security_database, log_event, mask_phone, mask_email
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -22,26 +23,34 @@ def _safe_rows(query: str, params=()):
         return []
 
 
-def load_customers():
-    return _safe_rows(
+def load_customers(employee_id: int):
+    rows = _safe_rows(
         """
         SELECT id, name, phone, email, property_type, budget,
                district, status, note, favorite
         FROM customers
+        WHERE interested_employee_id = ?
         ORDER BY name COLLATE NOCASE
-        """
+        """,
+        (employee_id,),
     )
+    for row in rows:
+        row["phone"] = mask_phone(row.get("phone", ""))
+        row["email"] = mask_email(row.get("email", ""))
+    return rows
 
 
-def load_properties():
+def load_properties(employee_id: int):
     return _safe_rows(
         """
         SELECT id, title, listing_type, property_type, price,
                square_meter, district, address, status, note,
                latitude, longitude
         FROM properties
+        WHERE assigned_employee_id = ?
         ORDER BY title COLLATE NOCASE
-        """
+        """,
+        (employee_id,),
     )
 
 
@@ -69,20 +78,30 @@ def load_banners():
 
 
 async def build_employee_panel(page: ft.Page):
+    initialize_security_database()
     page.title = "Kalem Emlak - Çalışan Paneli"
     page.bgcolor = ft.Colors.GREY_100
     page.padding = 0
 
     user_data = page.data if isinstance(page.data, dict) else {}
+    employee_id = int(user_data.get("user_id") or 0)
     employee_name = user_data.get("user_name", "Çalışan")
     employee_username = user_data.get("user_username", "")
     employee_email = user_data.get("user_email", "")
     employee_phone = user_data.get("user_phone", "")
 
-    customers = load_customers()
-    properties = load_properties()
+    customers = load_customers(employee_id)
+    properties = load_properties(employee_id)
     documents = load_documents()
     banners = load_banners()
+
+    log_event(
+        employee_id,
+        employee_name,
+        "employee",
+        "Çalışan paneli açıldı",
+        "Oturum",
+    )
 
     appointments = []
     selected_page = "Ana Sayfa"
@@ -158,7 +177,7 @@ async def build_employee_panel(page: ft.Page):
                 content=ft.Row(
                     controls=[
                         ft.Image(
-                            src="logo.png",
+                            src="kalem_logo_v2.png",
                             width=105,
                             height=65,
                             fit="contain",
@@ -294,7 +313,140 @@ async def build_employee_panel(page: ft.Page):
             for item in appointments
         ]
 
+    def create_security_watermark():
+        watermark_text = (
+            f"{employee_name} • {employee_username} • "
+            f"{datetime.now().strftime('%d.%m.%Y %H:%M:%S')}"
+        )
+
+        return ft.Column(
+            controls=[
+                ft.Text(
+                    watermark_text,
+                    size=13,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.with_opacity(
+                        0.12,
+                        ft.Colors.RED_700,
+                    ),
+                    text_align=ft.TextAlign.CENTER,
+                )
+                for _ in range(11)
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_AROUND,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=18,
+        )
+
     def customer_card(item):
+        async def close_customer_dialog(e):
+            page.pop_dialog()
+
+        async def view_customer(e):
+            log_event(
+                employee_id,
+                employee_name,
+                "employee",
+                "Müşteri görüntülendi",
+                "Müşteri",
+                item["id"],
+                item["name"],
+            )
+
+            page.show_dialog(
+                ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Müşteri Bilgileri"),
+                    content=ft.Container(
+                        content=ft.Stack(
+                            controls=[
+                                ft.Container(
+                                    content=create_security_watermark(),
+                                    alignment=ft.Alignment.CENTER,
+                                    expand=True,
+                                ),
+                                ft.Column(
+                                    controls=[
+                                ft.Row(
+                                    controls=[
+                                        ft.CircleAvatar(
+                                            content=ft.Text(
+                                                item["name"][:1].upper(),
+                                                color=ft.Colors.WHITE,
+                                            ),
+                                            bgcolor=ft.Colors.BLUE_700,
+                                        ),
+                                        ft.Column(
+                                            controls=[
+                                                ft.Text(
+                                                    item["name"],
+                                                    size=18,
+                                                    weight=ft.FontWeight.BOLD,
+                                                ),
+                                                ft.Text(
+                                                    item.get("status") or "",
+                                                    color=ft.Colors.GREY_600,
+                                                ),
+                                            ],
+                                            spacing=2,
+                                            expand=True,
+                                        ),
+                                    ],
+                                ),
+                                ft.Divider(),
+                                ft.Text(
+                                    f"Telefon: {item.get('phone') or '-'}"
+                                ),
+                                ft.Text(
+                                    f"E-posta: {item.get('email') or '-'}"
+                                ),
+                                ft.Text(
+                                    f"İlgilendiği mülk: "
+                                    f"{item.get('property_type') or '-'}"
+                                ),
+                                ft.Text(
+                                    f"Bölge: {item.get('district') or '-'}"
+                                ),
+                                ft.Text(
+                                    f"Bütçe: {item.get('budget') or '-'}"
+                                ),
+                                ft.Text(
+                                    f"Not: {item.get('note') or 'Not eklenmedi'}"
+                                ),
+                                ft.Container(
+                                    content=ft.Text(
+                                        (
+                                            "Bu ekran kişiye özel güvenlik "
+                                            "damgası içerir. Görüntüleme tarih ve "
+                                            "saat bilgisiyle kayıt altındadır."
+                                        ),
+                                        size=11,
+                                        color=ft.Colors.ORANGE_700,
+                                    ),
+                                    bgcolor=ft.Colors.ORANGE_50,
+                                    padding=10,
+                                    border_radius=8,
+                                ),
+                                    ],
+                                    tight=True,
+                                    spacing=10,
+                                    scroll=ft.ScrollMode.AUTO,
+                                ),
+                            ],
+                            expand=True,
+                        ),
+                        width=460,
+                        height=430,
+                    ),
+                    actions=[
+                        ft.Button(
+                            content=ft.Text("Kapat"),
+                            on_click=close_customer_dialog,
+                        ),
+                    ],
+                )
+            )
+
         return ft.Container(
             content=ft.Column(
                 controls=[
@@ -331,6 +483,21 @@ async def build_employee_panel(page: ft.Page):
                         item.get("note") or "Not eklenmedi",
                         size=12,
                         color=ft.Colors.GREY_600,
+                    ),
+                    ft.Row(
+                        controls=[
+                            ft.Button(
+                                content=ft.Row(
+                                    controls=[
+                                        ft.Icon(ft.Icons.VISIBILITY, size=18),
+                                        ft.Text("Müşteriyi Görüntüle"),
+                                    ],
+                                    tight=True,
+                                ),
+                                on_click=view_customer,
+                            ),
+                        ],
+                        alignment=ft.MainAxisAlignment.END,
                     ),
                 ],
                 spacing=8,
@@ -669,7 +836,7 @@ async def build_employee_panel(page: ft.Page):
                     content=ft.Row(
                         controls=[
                             ft.Image(
-                                src="logo.png",
+                                src="kalem_logo_v2.png",
                                 width=105,
                                 height=65,
                                 fit="contain",
@@ -731,7 +898,7 @@ async def build_employee_panel(page: ft.Page):
                     on_click=open_sidebar,
                 ),
                 ft.Image(
-                    src="logo.png",
+                    src="kalem_logo_v2.png",
                     width=55,
                     height=38,
                     fit="contain",
